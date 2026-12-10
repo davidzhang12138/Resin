@@ -194,6 +194,58 @@ func pumpPreparedTunnel(
 	return pumpPreparedTunnelReader(clientConn, clientToUpstream, session, opts)
 }
 
+type tunnelCopySide uint8
+
+const (
+	tunnelCopySideNone tunnelCopySide = iota
+	tunnelCopySideClient
+	tunnelCopySideUpstream
+)
+
+type errTrackingReader struct {
+	r   io.Reader
+	err error
+}
+
+func (t *errTrackingReader) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		t.err = err
+	}
+	return n, err
+}
+
+type errTrackingWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (t *errTrackingWriter) Write(p []byte) (int, error) {
+	n, err := t.w.Write(p)
+	if err != nil {
+		t.err = err
+	}
+	return n, err
+}
+
+func copyTunnelStream(dst io.Writer, dstSide tunnelCopySide, src io.Reader, srcSide tunnelCopySide) (int64, error, tunnelCopySide) {
+	dstTracker := &errTrackingWriter{w: dst}
+	srcTracker := &errTrackingReader{r: src}
+	n, err := io.Copy(dstTracker, srcTracker)
+	if err == nil {
+		return n, nil, tunnelCopySideNone
+	}
+	// io.Copy prioritizes write errors over read errors when both occur on the same chunk.
+	switch {
+	case dstTracker.err != nil:
+		return n, err, dstSide
+	case srcTracker.err != nil:
+		return n, err, srcSide
+	default:
+		return n, err, tunnelCopySideNone
+	}
+}
+
 func pumpPreparedTunnelReader(
 	clientConn net.Conn,
 	clientToUpstream io.Reader,
@@ -205,8 +257,9 @@ func pumpPreparedTunnelReader(
 	}
 
 	type copyResult struct {
-		n   int64
-		err error
+		n       int64
+		err     error
+		errSide tunnelCopySide
 	}
 	var closeBothOnce sync.Once
 	closeBoth := func() {
@@ -218,11 +271,11 @@ func pumpPreparedTunnelReader(
 	ingressBytesCh := make(chan copyResult, 1)
 	egressBytesCh := make(chan copyResult, 1)
 	go func() {
-		n, copyErr := io.Copy(session.upstreamConn, clientToUpstream)
+		n, copyErr, errSide := copyTunnelStream(session.upstreamConn, tunnelCopySideUpstream, clientToUpstream, tunnelCopySideClient)
 		if !isBenignTunnelCopyError(copyErr) || !closeWriteConn(session.upstreamConn) {
 			closeBoth()
 		}
-		egressBytesCh <- copyResult{n: n, err: copyErr}
+		egressBytesCh <- copyResult{n: n, err: copyErr, errSide: errSide}
 	}()
 	go func() {
 		var upstreamReader io.Reader = session.upstreamConn
@@ -230,11 +283,11 @@ func pumpPreparedTunnelReader(
 			// 隧道首字耗时以目标站点返回的第一批字节为准，而不是 CONNECT/SOCKS 握手完成。
 			upstreamReader = &firstByteReader{reader: session.upstreamConn, onFirstByte: opts.onFirstIngressByte}
 		}
-		n, copyErr := io.Copy(clientConn, upstreamReader)
+		n, copyErr, errSide := copyTunnelStream(clientConn, tunnelCopySideClient, upstreamReader, tunnelCopySideUpstream)
 		if !isBenignTunnelCopyError(copyErr) || !closeWriteConn(clientConn) {
 			closeBoth()
 		}
-		ingressBytesCh <- copyResult{n: n, err: copyErr}
+		ingressBytesCh <- copyResult{n: n, err: copyErr, errSide: errSide}
 	}()
 
 	ingressResult := <-ingressBytesCh
@@ -243,11 +296,19 @@ func pumpPreparedTunnelReader(
 
 	ingressErrBenign := isBenignTunnelCopyError(ingressResult.err)
 	egressErrBenign := isBenignTunnelCopyError(egressResult.err)
-	// A client-side TCP reset after the upstream response has already started is
-	// a shutdown artifact, not an upstream failure. This commonly happens when a
-	// tunnel client exits immediately after consuming the response.
-	if !egressErrBenign && ingressResult.n > 0 && isClientReadResetError(egressResult.err) {
+	// A client-side TCP reset or broken pipe after the upstream response has
+	// already started is a client shutdown artifact, not an upstream failure.
+	// Restrict suppression to errors attributed to the client side so upstream
+	// resets during uploads or downloads are still logged and penalized.
+	if !egressErrBenign && ingressResult.n > 0 &&
+		egressResult.errSide == tunnelCopySideClient &&
+		isClientReadResetError(egressResult.err) {
 		egressErrBenign = true
+	}
+	if !ingressErrBenign && ingressResult.n > 0 &&
+		ingressResult.errSide == tunnelCopySideClient &&
+		isClientWriteDisconnectError(ingressResult.err) {
+		ingressErrBenign = true
 	}
 
 	result := tunnelRelayResult{

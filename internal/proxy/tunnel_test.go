@@ -2,10 +2,13 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -301,5 +304,257 @@ func TestPumpPreparedTunnelReader_ClientReadResetAfterIngressDoesNotFail(t *test
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected upstream side to finish")
+	}
+}
+
+type failAfterNWritesConn struct {
+	net.Conn
+	allowWrites int32
+	writes      atomic.Int32
+	err         error
+}
+
+func (c *failAfterNWritesConn) Write(p []byte) (int, error) {
+	if int(c.writes.Add(1)) > int(c.allowWrites) {
+		return 0, c.err
+	}
+	return c.Conn.Write(p)
+}
+
+type failAfterNReadsConn struct {
+	net.Conn
+	allowReads int32
+	reads      atomic.Int32
+	err        error
+}
+
+func (c *failAfterNReadsConn) Read(p []byte) (int, error) {
+	if int(c.reads.Add(1)) > int(c.allowReads) {
+		return 0, c.err
+	}
+	return c.Conn.Read(p)
+}
+
+func TestPumpPreparedTunnelReader_UpstreamWriteResetAfterIngressFails(t *testing.T) {
+	proxyClientConn, clientPeer := net.Pipe()
+	proxyUpstreamConn, upstreamPeer := net.Pipe()
+	defer proxyClientConn.Close()
+	defer clientPeer.Close()
+	defer proxyUpstreamConn.Close()
+	defer upstreamPeer.Close()
+
+	injectErr := &net.OpError{
+		Op:  "write",
+		Net: "tcp",
+		Err: &os.SyscallError{Syscall: "write", Err: syscall.ECONNRESET},
+	}
+	wrappedUpstream := &failAfterNWritesConn{
+		Conn:        proxyUpstreamConn,
+		allowWrites: 1,
+		err:         injectErr,
+	}
+
+	resultCh := make(chan tunnelRelayResult, 1)
+	go func() {
+		resultCh <- pumpPreparedTunnelReader(
+			proxyClientConn,
+			proxyClientConn,
+			&preparedTunnel{
+				upstreamConn: wrappedUpstream,
+				recordResult: func(bool, error) {},
+			},
+			tunnelPumpOptions{},
+		)
+	}()
+
+	const chunk1 = "hello"
+	const resp1 = "world"
+	const chunk2 = "upload-body"
+
+	upstreamDone := make(chan error, 1)
+	go func() {
+		buf := make([]byte, len(chunk1))
+		if _, err := io.ReadFull(upstreamPeer, buf); err != nil {
+			upstreamDone <- err
+			return
+		}
+		if _, err := upstreamPeer.Write([]byte(resp1)); err != nil {
+			upstreamDone <- err
+			return
+		}
+		upstreamDone <- nil
+	}()
+
+	if _, err := clientPeer.Write([]byte(chunk1)); err != nil {
+		t.Fatalf("write chunk1: %v", err)
+	}
+	respBuf := make([]byte, len(resp1))
+	if _, err := io.ReadFull(clientPeer, respBuf); err != nil {
+		t.Fatalf("read resp1: %v", err)
+	}
+	if err := <-upstreamDone; err != nil {
+		t.Fatalf("upstream peer error: %v", err)
+	}
+
+	// Second client upload triggers upstream write ECONNRESET.
+	_, _ = clientPeer.Write([]byte(chunk2))
+
+	select {
+	case result := <-resultCh:
+		if result.netOK {
+			t.Fatalf("netOK: got true, want false")
+		}
+		if result.proxyErr != ErrUpstreamRequestFailed {
+			t.Fatalf("proxyErr: got %+v, want %+v", result.proxyErr, ErrUpstreamRequestFailed)
+		}
+		if result.upstreamStage != "connect_client_to_upstream_copy" {
+			t.Fatalf("upstreamStage: got %q, want %q", result.upstreamStage, "connect_client_to_upstream_copy")
+		}
+		if !errors.Is(result.upstreamErr, syscall.ECONNRESET) {
+			t.Fatalf("upstreamErr: got %v, want ECONNRESET", result.upstreamErr)
+		}
+		if result.ingressBytes != int64(len(resp1)) {
+			t.Fatalf("ingressBytes: got %d, want %d", result.ingressBytes, len(resp1))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected tunnel relay result")
+	}
+}
+
+func TestPumpPreparedTunnelReader_ClientWriteDisconnectAfterIngressDoesNotFail(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		errno syscall.Errno
+	}{
+		{name: "EPIPE", errno: syscall.EPIPE},
+		{name: "ECONNRESET", errno: syscall.ECONNRESET},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proxyClientConn, clientPeer := net.Pipe()
+			proxyUpstreamConn, upstreamPeer := net.Pipe()
+			defer proxyClientConn.Close()
+			defer clientPeer.Close()
+			defer proxyUpstreamConn.Close()
+			defer upstreamPeer.Close()
+
+			wrappedClient := &failAfterNWritesConn{
+				Conn:        proxyClientConn,
+				allowWrites: 1,
+				err: &net.OpError{
+					Op:  "write",
+					Net: "tcp",
+					Err: &os.SyscallError{Syscall: "write", Err: tc.errno},
+				},
+			}
+
+			resultCh := make(chan tunnelRelayResult, 1)
+			go func() {
+				resultCh <- pumpPreparedTunnelReader(
+					wrappedClient,
+					wrappedClient,
+					&preparedTunnel{
+						upstreamConn: proxyUpstreamConn,
+						recordResult: func(bool, error) {},
+					},
+					tunnelPumpOptions{},
+				)
+			}()
+
+			const resp1 = "headers"
+			const resp2 = "body"
+			go func() {
+				_, _ = upstreamPeer.Write([]byte(resp1))
+			}()
+
+			buf := make([]byte, len(resp1))
+			if _, err := io.ReadFull(clientPeer, buf); err != nil {
+				t.Fatalf("read resp1: %v", err)
+			}
+
+			// Second write hits injected client-side write disconnect.
+			_, _ = upstreamPeer.Write([]byte(resp2))
+
+			select {
+			case result := <-resultCh:
+				if !result.netOK {
+					t.Fatalf("netOK: got false, want true (stage=%q err=%v)", result.upstreamStage, result.upstreamErr)
+				}
+				if result.proxyErr != nil {
+					t.Fatalf("proxyErr: got %+v, want nil", result.proxyErr)
+				}
+				if result.upstreamStage != "" {
+					t.Fatalf("upstreamStage: got %q, want empty", result.upstreamStage)
+				}
+				if result.ingressBytes != int64(len(resp1)) {
+					t.Fatalf("ingressBytes: got %d, want %d", result.ingressBytes, len(resp1))
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("expected tunnel relay result")
+			}
+		})
+	}
+}
+
+func TestPumpPreparedTunnelReader_UpstreamReadResetAfterIngressFails(t *testing.T) {
+	proxyClientConn, clientPeer := net.Pipe()
+	proxyUpstreamConn, upstreamPeer := net.Pipe()
+	defer proxyClientConn.Close()
+	defer clientPeer.Close()
+	defer proxyUpstreamConn.Close()
+	defer upstreamPeer.Close()
+
+	injectErr := &net.OpError{
+		Op:  "read",
+		Net: "tcp",
+		Err: &os.SyscallError{Syscall: "read", Err: syscall.ECONNRESET},
+	}
+	wrappedUpstream := &failAfterNReadsConn{
+		Conn:       proxyUpstreamConn,
+		allowReads: 1,
+		err:        injectErr,
+	}
+
+	resultCh := make(chan tunnelRelayResult, 1)
+	go func() {
+		resultCh <- pumpPreparedTunnelReader(
+			proxyClientConn,
+			proxyClientConn,
+			&preparedTunnel{
+				upstreamConn: wrappedUpstream,
+				recordResult: func(bool, error) {},
+			},
+			tunnelPumpOptions{},
+		)
+	}()
+
+	const resp1 = "headers"
+	go func() {
+		_, _ = upstreamPeer.Write([]byte(resp1))
+	}()
+
+	buf := make([]byte, len(resp1))
+	if _, err := io.ReadFull(clientPeer, buf); err != nil {
+		t.Fatalf("read resp1: %v", err)
+	}
+
+	select {
+	case result := <-resultCh:
+		if result.netOK {
+			t.Fatalf("netOK: got true, want false")
+		}
+		if result.proxyErr != ErrUpstreamRequestFailed {
+			t.Fatalf("proxyErr: got %+v, want %+v", result.proxyErr, ErrUpstreamRequestFailed)
+		}
+		if result.upstreamStage != "connect_upstream_to_client_copy" {
+			t.Fatalf("upstreamStage: got %q, want %q", result.upstreamStage, "connect_upstream_to_client_copy")
+		}
+		if !errors.Is(result.upstreamErr, syscall.ECONNRESET) {
+			t.Fatalf("upstreamErr: got %v, want ECONNRESET", result.upstreamErr)
+		}
+		if result.ingressBytes != int64(len(resp1)) {
+			t.Fatalf("ingressBytes: got %d, want %d", result.ingressBytes, len(resp1))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected tunnel relay result")
 	}
 }

@@ -168,6 +168,10 @@ func isClientReadResetError(err error) bool {
 	if err == nil {
 		return false
 	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && strings.EqualFold(opErr.Op, "write") {
+		return false
+	}
 
 	switch extractErrnoCode(err) {
 	case "ECONNRESET", "ECONNABORTED":
@@ -176,4 +180,24 @@ func isClientReadResetError(err error) bool {
 
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "connection reset by peer") || strings.Contains(msg, "software caused connection abort")
+}
+
+func isClientWriteDisconnectError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && strings.EqualFold(opErr.Op, "read") {
+		return false
+	}
+
+	switch extractErrnoCode(err) {
+	case "EPIPE", "ECONNRESET", "ECONNABORTED":
+		return true
+	}
+
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "connection reset by peer") ||
+		strings.Contains(msg, "software caused connection abort")
 }

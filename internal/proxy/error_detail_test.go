@@ -74,3 +74,79 @@ func TestIsBenignTunnelCopyError(t *testing.T) {
 		})
 	}
 }
+
+func TestIsClientReadResetError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{
+			name: "read-reset",
+			err:  &net.OpError{Op: "read", Net: "tcp", Err: &os.SyscallError{Syscall: "read", Err: syscall.ECONNRESET}},
+			want: true,
+		},
+		{
+			name: "read-aborted",
+			err:  &net.OpError{Op: "read", Net: "tcp", Err: &os.SyscallError{Syscall: "read", Err: syscall.ECONNABORTED}},
+			want: true,
+		},
+		{
+			name: "write-reset-rejected",
+			err:  &net.OpError{Op: "write", Net: "tcp", Err: &os.SyscallError{Syscall: "write", Err: syscall.ECONNRESET}},
+			want: false,
+		},
+		{name: "message-reset", err: errors.New("read tcp: connection reset by peer"), want: true},
+		{name: "epipe", err: syscall.EPIPE, want: false},
+		{name: "econnrefused", err: syscall.ECONNREFUSED, want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isClientReadResetError(tc.err); got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsClientWriteDisconnectError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{
+			name: "write-epipe",
+			err:  &net.OpError{Op: "write", Net: "tcp", Err: &os.SyscallError{Syscall: "write", Err: syscall.EPIPE}},
+			want: true,
+		},
+		{
+			name: "write-reset",
+			err:  &net.OpError{Op: "write", Net: "tcp", Err: &os.SyscallError{Syscall: "write", Err: syscall.ECONNRESET}},
+			want: true,
+		},
+		{
+			name: "write-aborted",
+			err:  &net.OpError{Op: "write", Net: "tcp", Err: &os.SyscallError{Syscall: "write", Err: syscall.ECONNABORTED}},
+			want: true,
+		},
+		{
+			name: "read-reset-rejected",
+			err:  &net.OpError{Op: "read", Net: "tcp", Err: &os.SyscallError{Syscall: "read", Err: syscall.ECONNRESET}},
+			want: false,
+		},
+		{name: "message-broken-pipe", err: errors.New("write tcp: broken pipe"), want: true},
+		{name: "unexpected-eof", err: io.ErrUnexpectedEOF, want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isClientWriteDisconnectError(tc.err); got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
